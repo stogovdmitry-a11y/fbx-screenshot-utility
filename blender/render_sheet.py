@@ -234,6 +234,11 @@ def build_data(mat, pass_name, images, invert_g):
         tree.links.new(normal_color_socket(tree, images["normal"], invert_g), emit.inputs["Color"])
     elif pass_name == "normal":
         emit.inputs["Color"].default_value = (0.5, 0.5, 1.0, 1.0)
+    elif pass_name in {"roughness", "metallic"} and images.get("pipeline") == "owlcat" and images.get("masks") is not None:
+        node = tex_node(tree, images["masks"], -780, 80)
+        separate = tree.nodes.new("ShaderNodeSeparateColor")
+        tree.links.new(node.outputs["Color"], separate.inputs["Color"])
+        tree.links.new(separate.outputs["Red" if pass_name == "roughness" else "Blue"], emit.inputs["Color"])
     else:
         image = images.get(pass_name)
         if image is not None:
@@ -617,6 +622,22 @@ def orbit_radius(camera, extent, front, frames, start, step, height_frac, distan
     return worst * distance_scale, horizontal
 
 
+def orthographic_scale(extent, front, frames, start, step, height_frac, horizontal):
+    """Fit the projected bounding box at every turnaround angle in a square frame."""
+    largest = 0.001
+    for index in range(max(1, frames)):
+        direction = orbit_direction(front, start + index * step)
+        view_dir = elevated_direction(direction, horizontal, height_frac, extent)
+        right = Vector((0.0, 0.0, 1.0)).cross(view_dir).normalized()
+        up = view_dir.cross(right).normalized()
+        for sx in (-0.5, 0.5):
+            for sy in (-0.5, 0.5):
+                for sz in (-0.5, 0.5):
+                    offset = Vector((extent.x * sx, extent.y * sy, extent.z * sz))
+                    largest = max(largest, abs(offset.dot(right)), abs(offset.dot(up)))
+    return largest * 2.0 * 1.16
+
+
 def place_rig(camera, lights, center, extent, distance, direction, height_frac, horizontal):
     view_dir = elevated_direction(direction, horizontal, height_frac, extent)
     camera.location = center + view_dir * distance
@@ -696,19 +717,29 @@ def apply_pass(pass_name, resolved):
             build_lit(mat, images, images["invert_g"])
 
 
-def source_basecolor_material(material):
-    """Render the original Principled Base Color graph without lighting."""
+def source_data_material(material, pass_name, smoothness=False):
+    """Render an original Principled input without lighting."""
     if sheetlib.find_principled(material) is None:
         return None
     result = material.copy()
     tree = result.node_tree
     principled = sheetlib.find_principled(result)
-    base = principled.inputs["Base Color"]
+    base = principled.inputs[{"basecolor": "Base Color", "roughness": "Roughness", "metallic": "Metallic"}[pass_name]]
     emit = tree.nodes.new("ShaderNodeEmission")
-    if base.is_linked:
+    if pass_name == "roughness" and smoothness:
+        invert = tree.nodes.new("ShaderNodeMath")
+        invert.operation = "SUBTRACT"
+        invert.inputs[0].default_value = 1.0
+        if base.is_linked:
+            tree.links.new(base.links[0].from_socket, invert.inputs[1])
+        else:
+            invert.inputs[1].default_value = base.default_value
+        tree.links.new(invert.outputs[0], emit.inputs["Color"])
+    elif base.is_linked:
         tree.links.new(base.links[0].from_socket, emit.inputs["Color"])
     else:
-        emit.inputs["Color"].default_value = base.default_value
+        value = base.default_value
+        emit.inputs["Color"].default_value = value if pass_name == "basecolor" else (value, value, value, 1.0)
     alpha = principled.inputs.get("Alpha")
     shader = emit.outputs["Emission"]
     if alpha is not None and (alpha.is_linked or alpha.default_value < 1.0):
@@ -729,7 +760,7 @@ def source_basecolor_material(material):
     return result
 
 
-def load_source_materials(fbx, meshes, synthetic_slots=()):
+def load_source_materials(fbx, meshes, synthetic_slots=(), smoothness=False):
     """Keep Blender-origin materials separate from the generated pass materials."""
     library = Path(fbx).with_suffix(".materials.blend")
     if not library.is_file():
@@ -745,13 +776,62 @@ def load_source_materials(fbx, meshes, synthetic_slots=()):
             raise RuntimeError("Blender materials not found in source library: " + ", ".join(sorted(missing)))
         target.materials = sorted(names)
     originals = dict(zip(sorted(names), target.materials))
-    basecolors = {name: source_basecolor_material(mat) for name, mat in originals.items()}
-    return [(slot, mat, originals[mat.name], basecolors[mat.name]) for slot, mat in slots]
+    data = {name: {key: source_data_material(mat, key, smoothness) for key in ("basecolor", "roughness", "metallic")} for name, mat in originals.items()}
+    return [(slot, mat, originals[mat.name], data[mat.name]) for slot, mat in slots]
 
 
 def select_source_materials(slots, use_source):
-    for slot, generated, original, basecolor in slots:
-        slot.material = (basecolor or generated) if use_source == "basecolor" else original if use_source else generated
+    for slot, generated, original, data in slots:
+        slot.material = (data.get(use_source) or generated) if isinstance(use_source, str) else original if use_source else generated
+
+
+def missing_material_textures(material):
+    """Find unavailable image files connected to a material's active output."""
+    if not material or not material.use_nodes or not material.node_tree:
+        return []
+    found = []
+    seen = set()
+
+    def visit(node):
+        identity = node.as_pointer()
+        if identity in seen:
+            return
+        seen.add(identity)
+        if node.type == "TEX_IMAGE" and node.image:
+            image = node.image
+            if image.source == "FILE" and not image.packed_file and not all(image.size):
+                path = bpy.path.abspath(image.filepath, library=image.library)
+                found.append((Path(path).name if path else image.name, path))
+        if node.type == "GROUP" and node.node_tree:
+            for output in node.node_tree.nodes:
+                if output.type == "GROUP_OUTPUT" and output.is_active_output:
+                    visit(output)
+        for socket in node.inputs:
+            for link in socket.links:
+                visit(link.from_node)
+
+    for node in material.node_tree.nodes:
+        if node.type == "OUTPUT_MATERIAL" and node.is_active_output:
+            visit(node)
+    return found
+
+
+def validate_textures(job, resolved, source_materials):
+    missing = set()
+    for pass_name in job["passes"]:
+        select_source_materials(source_materials, False)
+        apply_pass(pass_name, resolved)
+        if pass_name == "material" and source_materials:
+            select_source_materials(source_materials, True)
+        elif pass_name in {"basecolor", "roughness", "metallic"} and source_materials:
+            select_source_materials(source_materials, pass_name)
+        for mat in sheetlib.materials_in_order():
+            for name, path in missing_material_textures(mat):
+                missing.add((name, path))
+    select_source_materials(source_materials, False)
+    if missing:
+        print("MISSING_TEXTURES " + json.dumps(sorted(missing), ensure_ascii=False), flush=True)
+        raise RuntimeError("Missing texture files")
 
 
 def render_wire(
@@ -795,9 +875,9 @@ def render_wire(
         if pass_name == "material" and source_materials:
             apply_pass(pass_name, resolved)
             select_source_materials(source_materials, True)
-        elif pass_name == "basecolor" and source_materials:
+        elif pass_name in {"basecolor", "roughness", "metallic"} and source_materials:
             apply_pass(pass_name, resolved)
-            select_source_materials(source_materials, "basecolor")
+            select_source_materials(source_materials, pass_name)
         else:
             apply_pass(pass_name, resolved)
     else:
@@ -833,7 +913,9 @@ def render_wire(
     prepare_engine(scene, lit, raytracing, cycles)
     scene.eevee.taa_render_samples = 32 if lit else 8
 
-    world_per_pixel = (2.0 * distance * math.tan(camera.data.angle * 0.5)) / max(frame_size, 1)
+    view_size = (camera.data.ortho_scale if camera.data.type == "ORTHO" else
+                 2.0 * distance * math.tan(camera.data.angle * 0.5))
+    world_per_pixel = view_size / max(frame_size, 1)
     world_thickness = world_per_pixel * max(1, thickness_px)
     red, green, blue = (srgb_to_linear(channel) for channel in color)
     material = bpy.data.materials.new("SheetWire")
@@ -904,7 +986,9 @@ def main():
     extent = maximum - minimum
     snapshots = {mat.name: sheetlib.snapshot_material(mat) for mat in sheetlib.materials_in_order()}
     resolved = resolve_materials(job, snapshots)
-    source_materials = load_source_materials(job["fbx"], meshes, synthetic_slots)
+    smoothness = not job.get("character", job.get("owlcat", True)) and job.get("surface_model") != "roughness"
+    source_materials = load_source_materials(job["fbx"], meshes, synthetic_slots, smoothness)
+    validate_textures(job, resolved, source_materials)
 
     scene = bpy.context.scene
     setup_render(scene, int(job["frame_size"]), extent)
@@ -944,8 +1028,14 @@ def main():
         float(job["start_degrees"]),
         float(job["step_degrees"]),
         height,
-        float(job.get("distance_scale", 1.0)),
+        1.0 if job.get("projection") == "ORTHO" else float(job.get("distance_scale", 1.0)),
     )
+    if job.get("projection") == "ORTHO":
+        camera_data.type = "ORTHO"
+        camera_data.ortho_scale = orthographic_scale(
+            extent, front, frames, float(job["start_degrees"]),
+            float(job["step_degrees"]), height, horizontal,
+        ) * float(job.get("distance_scale", 1.0))
 
     raytracing = bool(job.get("raytracing", True))
     cycles = bool(job.get("cycles", False))
@@ -954,9 +1044,9 @@ def main():
         if pass_name == "material" and source_materials:
             apply_pass(pass_name, resolved)
             select_source_materials(source_materials, True)
-        elif pass_name == "basecolor" and source_materials:
+        elif pass_name in {"basecolor", "roughness", "metallic"} and source_materials:
             apply_pass(pass_name, resolved)
-            select_source_materials(source_materials, "basecolor")
+            select_source_materials(source_materials, pass_name)
         else:
             apply_pass(pass_name, resolved)
         if pass_name in DATA_PASSES:

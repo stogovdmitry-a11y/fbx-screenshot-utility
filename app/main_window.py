@@ -489,12 +489,18 @@ class MainWindow(QMainWindow):
         self.start.setToolTip("0° looks from the chosen side. Orbit is around Z.")
         form.addRow("Start", self.start)
 
+        self.projection = QComboBox()
+        self.projection.addItem("Perspective", "PERSP")
+        self.projection.addItem("Orthographic", "ORTHO")
+        self.projection.setToolTip("Orthographic removes perspective distortion.")
+        form.addRow("Projection", self.projection)
+
         self.distance = QDoubleSpinBox()
         self.distance.setRange(0.4, 3)
         self.distance.setSingleStep(0.05)
         self.distance.setDecimals(2)
         self.distance.setValue(1.0)
-        self.distance.setToolTip("Multiplier on the distance fitted to the model bounds.")
+        self.distance.setToolTip("Framing multiplier: larger values show more space around the model.")
         form.addRow("Distance", self.distance)
 
         self.height = QDoubleSpinBox()
@@ -531,6 +537,13 @@ class MainWindow(QMainWindow):
         self.gap.setSuffix(" px")
         self.gap.setToolTip("Space between frames, in frame pixels. It scales with the sheet.")
         form.addRow("Gap", self.gap)
+
+        self.frame_width = QSpinBox()
+        self.frame_width.setRange(10, 100)
+        self.frame_width.setValue(100)
+        self.frame_width.setSuffix(" %")
+        self.frame_width.setToolTip("Crop the sides of each view to bring narrow models closer together. Low values can cut off the model.")
+        form.addRow("View width", self.frame_width)
 
         self.front = QComboBox()
         for value, label in (("-Y", "−Y"), ("+Y", "+Y"), ("-X", "−X"), ("+X", "+X")):
@@ -695,7 +708,7 @@ class MainWindow(QMainWindow):
         self.triangles_enabled = QCheckBox("Triangle count")
         self.triangles_enabled.setToolTip("Prints Triangles Count just above the dark footer.")
         self.texture_sizes_enabled = QCheckBox("Texture resolution")
-        self.texture_sizes_enabled.setToolTip("Prints texture dimensions under each texture row label.")
+        self.texture_sizes_enabled.setToolTip("Prints texture dimensions at the bottom of the sheet.")
 
         checks = QVBoxLayout()
         checks.addWidget(self.date_in_name)
@@ -782,10 +795,13 @@ class MainWindow(QMainWindow):
         self.blender_edit.setText(str(blender))
         self.frames.setValue(int(self._settings.value("frames", 6)))
         self.start.setValue(float(self._settings.value("start", 0)))
+        projection_index = self.projection.findData(self._settings.value("projection", "PERSP"))
+        self.projection.setCurrentIndex(max(0, projection_index))
         self.distance.setValue(float(self._settings.value("distance", 1)))
         self.height.setValue(float(self._settings.value("height", 0)))
         self.exposure.setValue(float(self._settings.value("exposure", 0.15)))
         self.gap.setValue(int(self._settings.value("gap", 0)))
+        self.frame_width.setValue(int(self._settings.value("frame_width_percent", 100)))
         saved_size = int(self._settings.value("frame_size", 768))
         index = self.frame_size.findData(saved_size)
         if index >= 0:
@@ -877,10 +893,12 @@ class MainWindow(QMainWindow):
         self._settings.setValue("blender", self.blender_edit.text().strip())
         self._settings.setValue("frames", self.frames.value())
         self._settings.setValue("start", self.start.value())
+        self._settings.setValue("projection", self.projection.currentData())
         self._settings.setValue("distance", self.distance.value())
         self._settings.setValue("height", self.height.value())
         self._settings.setValue("exposure", self.exposure.value())
         self._settings.setValue("gap", self.gap.value())
+        self._settings.setValue("frame_width_percent", self.frame_width.value())
         self._settings.setValue("frame_size", self.frame_size.currentData())
         self._settings.setValue("front", self.front.currentData())
         self._settings.setValue("invert_g", self.invert_g.isChecked())
@@ -986,14 +1004,17 @@ class MainWindow(QMainWindow):
 
     def _sheet_sizes(self, materials):
         found = {}
-        for maps in materials.values():
+        for name, maps in materials.items():
             for key in ("basecolor", "normal", "roughness", "metallic", "ao", "special"):
-                path = (maps.get(key) or "").strip()
-                if not path or not Path(path).is_file():
-                    continue
-                wh = self._texture_size(path)
+                source_key = "masks" if self.character.isChecked() and key in {"roughness", "metallic"} and maps.get("masks") else key
+                path = (maps.get(source_key) or "").strip()
+                if path:
+                    wh = self._texture_size(path) if Path(path).is_file() else None
+                else:
+                    wh = self._slots.get(name, {}).get("texture_sizes", {}).get(key)
                 if not wh:
                     continue
+                wh = tuple(wh)
                 found.setdefault(key, [])
                 if wh not in found[key]:
                     found[key].append(wh)
@@ -1205,7 +1226,8 @@ class MainWindow(QMainWindow):
         self._render_when_free = False
         self.log.appendPlainText(text)
         lines = [line for line in text.strip().splitlines() if line.strip()]
-        QMessageBox.warning(self, "Screenshot Utility", "\n".join(lines[-12:]) or "Failed")
+        message = text if text.startswith("Missing texture files.") else "\n".join(lines[-12:])
+        QMessageBox.warning(self, "Screenshot Utility", message or "Failed")
 
     def load_fbx(self, follow_fbx=False, from_blender=False):
         fbx = self.fbx_edit.text().strip()
@@ -1303,7 +1325,7 @@ class MainWindow(QMainWindow):
         owl = self.character.isChecked()
         if key == "special":
             return owl
-        if key in {"roughness", "metallic", "ao"}:
+        if key == "ao":
             return not owl
         return True
 
@@ -1323,7 +1345,7 @@ class MainWindow(QMainWindow):
         self.surface_model.setVisible(not owl)
         self._surface_caption.setVisible(not owl)
         self._toggle_emission(self.emission_enabled.isChecked())
-        self._refill_grid_passes()
+        self._apply_surface_model()
 
     def _refill_grid_passes(self):
         if not hasattr(self, "grid_pass"):
@@ -1344,7 +1366,7 @@ class MainWindow(QMainWindow):
         self.grid_pass.blockSignals(False)
 
     def _channel_label(self, key):
-        if key == "roughness" and self.surface_model.currentData() != "roughness":
+        if key == "roughness" and not self.character.isChecked() and self.surface_model.currentData() != "roughness":
             return "Smoothness"
         return dict(ALL_CHANNELS)[key]
 
@@ -1408,6 +1430,7 @@ class MainWindow(QMainWindow):
         self.slot_layout.addWidget(group)
         self._slots[mat["name"]] = {
             "fields": fields,
+            "texture_sizes": mat.get("texture_sizes") or {},
             "alpha": alpha,
             "has_alpha": bool(mat.get("has_alpha")),
             "roughness_label": roughness_label,
@@ -1709,6 +1732,7 @@ class MainWindow(QMainWindow):
         fonts = self._sheet_fonts()
         background = (self._bg_color.red(), self._bg_color.green(), self._bg_color.blue())
         gap = self.gap.value()
+        frame_width_percent = self.frame_width.value()
         long_side = int(self.frame_size.currentData())
 
         def work(thread):
@@ -1737,6 +1761,7 @@ class MainWindow(QMainWindow):
                     folder, ["material"], len(frames), output, name, task,
                     labels={"material": "MatCap"}, long_side=long_side,
                     background=background, gap=gap, fonts=fonts, project=project, logo=logo,
+                    frame_width_percent=frame_width_percent,
                 ))
 
         self.status.setText("Building the ZBrush sheet…")
@@ -1797,6 +1822,7 @@ class MainWindow(QMainWindow):
         sheet_side = int(self.frame_size.currentData())
         show_triangles = self.triangles_enabled.isChecked()
         gap = self.gap.value()
+        frame_width_percent = self.frame_width.value()
         fonts = self._sheet_fonts()
         render_frame = frame_size_for_long_side(
             sheet_side,
@@ -1811,12 +1837,14 @@ class MainWindow(QMainWindow):
             caption_project,
             0 if show_triangles else None,
             sizes,
+            frame_width_percent,
         )
         job_body = {
             "fbx": fbx,
             "frames": self.frames.value(),
             "step_degrees": self._step_degrees(),
             "start_degrees": self.start.value(),
+            "projection": self.projection.currentData(),
             "distance_scale": self.distance.value(),
             "height": self.height.value(),
             "exposure": self.exposure.value(),
@@ -1871,6 +1899,7 @@ class MainWindow(QMainWindow):
                     logo,
                     self._triangle_count(temp) if show_triangles else None,
                     sizes,
+                    frame_width_percent,
                 ))
             finally:
                 shutil.rmtree(temp, ignore_errors=True)

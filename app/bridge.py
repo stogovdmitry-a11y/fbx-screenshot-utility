@@ -5,7 +5,6 @@ import json
 import os
 import shutil
 import tempfile
-import time
 from pathlib import Path
 
 from app.paths import install_root
@@ -13,7 +12,6 @@ from app.paths import install_root
 ROOT = install_root()
 HOME = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))) / "ScreenshotUtility"
 INBOX = HOME / "inbox"
-EXPORTS = HOME / "exports"
 APP = HOME / "app.json"
 
 
@@ -46,7 +44,6 @@ def remove_temporary_export(fbx):
 
 def publish():
     _write(APP, {"pid": os.getpid(), "root": str(ROOT)})
-    _sweep_exports()
 
 
 def unpublish():
@@ -76,18 +73,6 @@ def take_request():
         return None
     finally:
         dest.unlink(missing_ok=True)
-
-
-def _sweep_exports():
-    if not EXPORTS.is_dir():
-        return
-    cutoff = time.time() - 2 * 24 * 3600
-    for path in list(EXPORTS.glob("*.fbx")) + list(EXPORTS.glob("*.materials.blend")):
-        try:
-            if path.stat().st_mtime < cutoff:
-                path.unlink()
-        except OSError:
-            pass
 
 
 def _read(path):

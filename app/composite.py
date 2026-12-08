@@ -103,14 +103,15 @@ def _darken(color):
     return darkened
 
 
-def _footer_block(frame_w, name, task, fonts=None, project="", triangles=None):
+def _footer_block(frame_w, name, task, fonts=None, project="", triangles=None, texture_lines=()):
     """Height of the gap under the frames plus the dark caption bar."""
     entries = _caption_entries(name, task, project)
     style = _caption_style(frame_w, fonts)
     gap_before = max(18, frame_w // 22)
-    if triangles is not None:
+    metadata_rows = len(texture_lines) + (triangles is not None)
+    if metadata_rows:
         pad = max(10, frame_w // 36)
-        gap_before = max(gap_before, style["row_h"] + pad * 2)
+        gap_before = max(gap_before, metadata_rows * style["row_h"] + pad * 2)
     rows_h = 0
     if entries:
         rows_h = len(entries) * style["row_h"] + (len(entries) - 1) * style["gap"]
@@ -187,23 +188,35 @@ def _paste_logo(sheet, logo_path, frame_w, bar_h):
     return base.convert("RGB")
 
 
-def _draw_triangles(sheet, bar_top, frame_w, fonts, count):
-    if count is None:
+def _texture_lines(rows, sizes):
+    dimensions = []
+    for key, _label, grid in rows:
+        if not grid:
+            for value in (sizes or {}).get(key, "").split():
+                if value not in dimensions:
+                    dimensions.append(value)
+    return [("Texture Resolution: ", "  ".join(dimensions))] if dimensions else []
+
+
+def _draw_metadata(sheet, bar_top, frame_w, fonts, count, texture_lines):
+    entries = list(texture_lines)
+    if count is not None:
+        entries.append(("Triangles Count: ", f"{int(count):,}".replace(",", " ")))
+    if not entries:
         return sheet
     style = _caption_style(frame_w, fonts)
     font = style["font"]
-    label = "Triangles Count: "
-    number = f"{int(count):,}".replace(",", " ")
-    label_w = font.getlength(label)
-    total_w = label_w + font.getlength(number)
-    x = (sheet.width - total_w) / 2
     pad = max(10, frame_w // 36)
     descent = max(0, font.getbbox("Ag", anchor="ls")[3])
     baseline = bar_top - pad - descent
     overlay = Image.new("RGBA", sheet.size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
-    draw.text((x, baseline), label, font=font, fill=(242, 242, 242, 178), anchor="ls")
-    draw.text((x + label_w, baseline), number, font=font, fill=(242, 242, 242, 255), anchor="ls")
+    for label, value in reversed(entries):
+        label_w = font.getlength(label)
+        x = (sheet.width - label_w - font.getlength(value)) / 2
+        draw.text((x, baseline), label, font=font, fill=(242, 242, 242, 178), anchor="ls")
+        draw.text((x + label_w, baseline), value, font=font, fill=(242, 242, 242, 255), anchor="ls")
+        baseline -= style["row_h"]
     return Image.alpha_composite(sheet.convert("RGBA"), overlay).convert("RGB")
 
 
@@ -227,31 +240,31 @@ def _size_font(frame_w, fonts):
     return _font(max(8, round(label_size * 0.62)), _face())
 
 
-def measure_sheet(frame_w, frame_count, rows, name="", task="", gap=0, fonts=None, project="", triangles=None, sizes=None):
+def measure_sheet(frame_w, frame_count, rows, name="", task="", gap=0, fonts=None, project="", triangles=None, sizes=None, frame_width_percent=100):
     """Pixel size of the finished sheet when every frame is frame_w square."""
     frame_w = max(1, int(frame_w))
     gap = max(0, int(gap))
-    gap_before, bar_h = _footer_block(frame_w, name, task, fonts, project, triangles)
+    texture_lines = _texture_lines(rows, sizes)
+    gap_before, bar_h = _footer_block(frame_w, name, task, fonts, project, triangles, texture_lines)
     pad_x = max(48, frame_w // 14)
     pad_top = max(72, frame_w // 9)
     footer_h = gap_before + bar_h
     font = _font(_type_scale(frame_w, fonts, "labels", max(22, frame_w // 13)), _face())
-    size_font = _size_font(frame_w, fonts)
     widest = 0
     for key, label, _grid in rows:
         widest = max(widest, _text_box(label, font)[2])
-        size_text = (sizes or {}).get(key)
-        if size_text:
-            widest = max(widest, _text_box(size_text, size_font)[2])
     label_w = widest + 36
     gaps_x = gap * max(0, frame_count - 1)
     gaps_y = gap * max(0, len(rows) - 1)
-    sheet_w = pad_x + label_w + frame_count * frame_w + gaps_x + pad_x
+    cropped_w = max(1, round(frame_w * max(1, min(100, frame_width_percent)) / 100))
+    sheet_w = pad_x + label_w + frame_count * cropped_w + gaps_x + pad_x
+    metadata_font = _caption_style(frame_w, fonts)["font"]
+    sheet_w = max(sheet_w, *(round(metadata_font.getlength(label + value)) + pad_x * 2 for label, value in texture_lines), 1)
     sheet_h = pad_top + len(rows) * frame_w + gaps_y + footer_h
     return sheet_w, sheet_h
 
 
-def frame_size_for_long_side(target, frame_count, passes, grid=None, name="", task="", labels=None, gap=0, fonts=None, project="", triangles=None, sizes=None):
+def frame_size_for_long_side(target, frame_count, passes, grid=None, name="", task="", labels=None, gap=0, fonts=None, project="", triangles=None, sizes=None, frame_width_percent=100):
     """Largest square frame whose sheet's long side is still within target."""
     rows = _sheet_rows(passes, labels, grid)
     if not rows or frame_count < 1:
@@ -261,7 +274,7 @@ def frame_size_for_long_side(target, frame_count, passes, grid=None, name="", ta
     low, high = 1, target
     while low <= high:
         mid = (low + high) // 2
-        width, height = measure_sheet(mid, frame_count, rows, name, task, gap, fonts, project, triangles, sizes)
+        width, height = measure_sheet(mid, frame_count, rows, name, task, gap, fonts, project, triangles, sizes, frame_width_percent)
         if max(width, height) <= target:
             best = mid
             low = mid + 1
@@ -302,6 +315,7 @@ def build_sheet(
     logo=None,
     triangles=None,
     sizes=None,
+    frame_width_percent=100,
 ):
     frame_dir = Path(frame_dir)
     background = tuple(background or SHEET_BG)
@@ -310,62 +324,48 @@ def build_sheet(
         raise ValueError("No rows to put on the sheet")
     with Image.open(frame_dir / f"{rows[0][0]}_00.png") as first:
         frame_w, frame_h = first.size
+    cropped_w = max(1, round(frame_w * max(1, min(100, frame_width_percent)) / 100))
+    crop_left = (frame_w - cropped_w) // 2
     gap = max(0, int(gap))
-    gap_before, bar_h = _footer_block(frame_w, name, task, fonts, project, triangles)
+    texture_lines = _texture_lines(rows, sizes)
+    gap_before, bar_h = _footer_block(frame_w, name, task, fonts, project, triangles, texture_lines)
     pad_x = max(48, frame_w // 14)
     pad_top = max(72, frame_w // 9)
     footer_h = gap_before + bar_h
     font = _font(_type_scale(frame_w, fonts, "labels", max(22, frame_w // 13)), _face())
-    size_font = _size_font(frame_w, fonts)
     widest = 0
     for key, label, _grid in rows:
         widest = max(widest, _text_box(label, font)[2])
-        size_text = (sizes or {}).get(key)
-        if size_text:
-            widest = max(widest, _text_box(size_text, size_font)[2])
     label_w = widest + 36
     gaps_x = gap * max(0, frame_count - 1)
     grid_h = len(rows) * frame_h + gap * max(0, len(rows) - 1)
-    sheet_w = pad_x + label_w + frame_count * frame_w + gaps_x + pad_x
+    sheet_w = pad_x + label_w + frame_count * cropped_w + gaps_x + pad_x
+    metadata_font = _caption_style(frame_w, fonts)["font"]
+    sheet_w = max(sheet_w, *(round(metadata_font.getlength(label + value)) + pad_x * 2 for label, value in texture_lines), 1)
     grid_top = pad_top
     sheet = Image.new("RGB", (sheet_w, grid_top + grid_h + footer_h), background)
     draw = ImageDraw.Draw(sheet)
 
     for row, (pass_name, label, with_grid) in enumerate(rows):
-        size_text = None if with_grid else (sizes or {}).get(pass_name)
         bbox = draw.textbbox((0, 0), label, font=font)
         text_h = bbox[3] - bbox[1]
         x = pad_x - bbox[0]
         row_y = grid_top + row * (frame_h + gap)
-        if size_text:
-            size_box = draw.textbbox((0, 0), size_text, font=size_font)
-            size_h = size_box[3] - size_box[1]
-            line_gap = max(10, frame_w // 28)
-            block_h = text_h + line_gap + size_h
-            y = row_y + (frame_h - block_h) / 2 - bbox[1]
-            draw.text((x, y), label, fill=(235, 235, 235), font=font)
-            draw.text(
-                (pad_x - size_box[0], y + text_h + line_gap - size_box[1]),
-                size_text,
-                fill=(176, 176, 176),
-                font=size_font,
-            )
-        else:
-            y = row_y + (frame_h - text_h) / 2 - bbox[1]
-            draw.text((x, y), label, fill=(235, 235, 235), font=font)
+        y = row_y + (frame_h - text_h) / 2 - bbox[1]
+        draw.text((x, y), label, fill=(235, 235, 235), font=font)
         for col in range(frame_count):
             filename = f"wire_{col:02d}.png" if with_grid else f"{pass_name}_{col:02d}.png"
             with Image.open(frame_dir / filename) as frame:
                 sheet.paste(
-                    _flatten(frame, background),
-                    (pad_x + label_w + col * (frame_w + gap), row_y),
+                    _flatten(frame.crop((crop_left, 0, crop_left + cropped_w, frame_h)), background),
+                    (pad_x + label_w + col * (cropped_w + gap), row_y),
                 )
 
     bar_top = grid_top + grid_h + gap_before
     bar = _darken(background)
     draw.rectangle((0, bar_top, sheet_w, sheet.height), fill=bar)
     sheet = _draw_caption_table(sheet, draw, bar_top, pad_x, name, task, project, frame_w, fonts)
-    sheet = _draw_triangles(sheet, bar_top, frame_w, fonts, triangles)
+    sheet = _draw_metadata(sheet, bar_top, frame_w, fonts, triangles, texture_lines)
     sheet = _draw_date(sheet, frame_w, fonts)
     sheet = _paste_logo(sheet, logo, frame_w, bar_h)
 

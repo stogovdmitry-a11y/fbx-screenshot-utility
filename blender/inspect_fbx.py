@@ -28,6 +28,11 @@ def main():
                 "has_roughness": snap["roughness"] is not None,
                 "has_metallic": snap["metallic"] is not None,
                 "has_alpha": snap["alpha"],
+                "texture_sizes": {
+                    key: list(snap[key].size)
+                    for key in ("basecolor", "normal", "roughness", "metallic")
+                    if snap[key] is not None and all(snap[key].size)
+                },
             }
         )
     payload = {

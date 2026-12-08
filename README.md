@@ -20,10 +20,12 @@ Desktop app for Windows. Build a turnaround sheet from an FBX or from views capt
 - Builds one PNG sheet. Each row is a pass, each column is a camera angle.
 - The **Long side** value is the long side of the finished sheet, not of a single frame.
 - Camera: frame count, start angle, distance scale, and height as a fraction of the model. The cameras are spaced evenly around a full turn. Two frames are front and side, 90° apart. `0°` looks from the chosen front (`−Y`, `+Y`, `−X`, `+X`). Up is Z.
-- Optional rows: Base Color (unlit), Normal, and a lit Material. Wireframe can be added as its own row, in a chosen color, over a chosen pass. Turn off **Use Textures** in Wireframe row to render a solid mesh with a chosen Base Color and Roughness (0–1). Enable **Unlit** to render the surface without lighting; Roughness has no effect in this mode.
+- **Projection** switches between perspective and orthographic rendering for FBX models. Orthographic removes perspective distortion; **Distance** adjusts the framing scale. The choice is remembered.
+- Optional rows include unlit Base Color, Normal, Roughness and Metallic, and a lit Material. In Character Pipeline, Roughness and Metallic use the red and blue channels of Masks. Wireframe can be added as its own row, in a chosen color, over a chosen pass. Turn off **Use Textures** in Wireframe row to render a solid mesh with a chosen Base Color and Roughness (0–1). Enable **Unlit** to render the surface without lighting; Roughness has no effect in this mode.
 - The lit Material row gets a soft disc under the feet, so the character reads as standing on something. It is not a shadow from the key light, and the flat texture rows do not get it.
-- **Texture resolution** controls whether each texture row shows the map's resolution, for example `4096×4096`. Material and wireframe rows skip it. If several slots disagree, the sizes are listed side by side.
+- **Texture resolution** shows the available map dimensions below the views, for example `4096×4096`. Distinct sizes are listed side by side. Missing texture files used by a render are reported before rendering.
 - Background color is shared by the render and the sheet padding.
+- **View width** crops each view equally from both sides, bringing narrow models closer together. Start at 100% and reduce it until the spacing looks right; very low values can cut off the model. **Gap** adds space between views and rows.
 - **Build sheet (F12)** writes the PNG. The path row just above the button is **Output Directory**. The sheet can open in its own window, scaled to fit that window. Last folders, texture assignments, and options are remembered.
 - The title bar shows the version. **GitHub**, next to the version at the bottom left, opens the repository.
 - On startup, the app checks for a newer stable release and displays a link next to **GitHub** when one is available.
@@ -103,7 +105,7 @@ It exports the meshes and starts a sheet in this utility, using the settings alr
 
 Blender sends use a private system temporary folder for the FBX and material library. The utility removes those files when it closes. The finished sheet goes to the selected output folder, which is remembered between sends.
 
-For Blender sends, Material uses the assigned Blender shaders and Base Color renders the Principled Base Color graph without lighting. For materials without a Principled shader, Base Color falls back to the texture imported from the FBX. Normal and other map rows still use imported or manually assigned maps. Blender's lighting and color management can differ from the utility's render setup.
+For Blender sends, Material uses the assigned Blender shaders. Base Color, Roughness and Metallic render their Principled input graphs without lighting; Smoothness shows the inverse of the shader's Roughness. For materials without a Principled shader, those rows fall back to imported or manually assigned maps. Normal and other map rows still use imported or manually assigned maps. Blender's lighting and color management can differ from the utility's render setup.
 
 Update both the utility and the addon when upgrading to 1.3.2. Blender and the utility must use the same Blender version to read the temporary material library. Files exported by earlier addon versions remain where they were saved; the new cleanup only removes temporary exports created by the current addon and handled by the current utility.
 
